@@ -1,13 +1,19 @@
-name: Build LinkGo Release APK
+name: Build LinkRs APK
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: build-linkrs-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout code
@@ -15,21 +21,47 @@ jobs:
 
       - name: Extract project ZIP
         run: |
-          for f in *.zip; do
-            unzip -o "$f" -x ".github/*"
+          for f in LinkRs*.zip; do
+            if [ -f "$f" ] && [ "$f" != "LinkRs_Online_Data.zip" ]; then
+              unzip -o "$f" -x ".github/*"
+            fi
           done
 
-      - name: Fix dependencies and compatibility
+      - name: Read app version
+        id: ver
         run: |
-          sed -i 's/startapp_sdk: \^0\.5\.0/startapp_sdk: ^1.0.1/g' pubspec.yaml
-          sed -i 's/allPlaylists\.where((p) => p\.id == _playlist\.id)\.firstOrNull/allPlaylists.where((p) => p.id == _playlist.id).cast<PlaylistModel?>().firstWhere((_) => true, orElse: () => null)/g' lib/screens/playlist_detail_screen.dart
-          sed -i 's/_links\.where((l) => !l\.isCompleted)\.firstOrNull/_links.where((l) => !l.isCompleted).cast<LinkItemModel?>().firstWhere((_) => true, orElse: () => null)/g' lib/screens/playlist_detail_screen.dart
+          VER=$(grep -E '^version:' pubspec.yaml | awk '{print $2}' | tr -d '\r')
+          SAFE_VER="${VER%%+*}"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "safe_version=$SAFE_VER" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Java 17
+      - name: Copy clean project files to bundle
+        run: |
+          python3 - <<'PY'
+          import os, shutil
+
+          dst_root = "release_bundle/LinkRs_Project"
+          os.makedirs(dst_root, exist_ok=True)
+          skip_dirs = {".git", "release_bundle", "build", ".dart_tool", "android"}
+
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+              for fn in sorted(files):
+                  if fn.endswith(".zip") or fn.endswith(".apk") or fn.endswith(".aab"):
+                      continue
+                  src = os.path.join(root, fn)
+                  rel = os.path.relpath(src, ".")
+                  dst = os.path.join(dst_root, rel)
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  shutil.copy2(src, dst)
+          print("Copied clean project files to", dst_root)
+          PY
+
+      - name: Setup Java 21
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -38,52 +70,59 @@ jobs:
           cache: true
 
       - name: Generate Android project scaffolding
-        run: flutter create . --platforms=android --org com.linkgo --project-name linkgo
-
-      - name: Configure LinkGo Android Manifest, Icons & Start.io Ads
-        run: python3 scripts/configure_android.py
+        run: flutter create . --platforms=android --org com.linkrs --project-name linkrs
 
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Update Android compileSdk to 36 for Start.io SDK
+      - name: Configure Android Manifest, Icons, Firebase, Crypto & Release Signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: python3 scripts/configure_android.py
+
+      - name: Build Release APK (Obfuscated)
+        env:
+          LINKRS_DATA_KEY: ${{ secrets.LINKRS_DATA_KEY }}
         run: |
-          python3 - << 'EOF'
-          import glob, os, re
+          if [ -n "$LINKRS_DATA_KEY" ]; then
+            flutter build apk --release --obfuscate --split-debug-info=build/debug-info --dart-define="LINKRS_DATA_KEY=$LINKRS_DATA_KEY"
+          else
+            flutter build apk --release --obfuscate --split-debug-info=build/debug-info
+          fi
 
-          for path in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
-              if os.path.isfile(path):
-                  with open(path, "r", encoding="utf-8") as f:
-                      txt = f.read()
-                  txt = re.sub(r"\bcompileSdk\s*=\s*\S+", "compileSdk = 36", txt)
-                  txt = re.sub(r"\bcompileSdkVersion\s+\S+", "compileSdkVersion 36", txt)
-                  txt = re.sub(r"\bcompileSdk\s+[^\s=]+", "compileSdk 36", txt)
-                  with open(path, "w", encoding="utf-8") as f:
-                      f.write(txt)
-                  print("Updated:", path)
+      - name: Prepare Release APK
+        env:
+          SAFE_VER: ${{ steps.ver.outputs.safe_version }}
+        run: |
+          APK_NAME="LinkRs_v${SAFE_VER}.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "$APK_NAME"
+          cp "$APK_NAME" "release_bundle/$APK_NAME"
 
-          pub_cache = os.environ.get("PUB_CACHE", os.path.expanduser("~/.pub-cache"))
-          pattern = os.path.join(pub_cache, "hosted", "pub.dev", "startapp_sdk-*", "android", "build.gradle*")
-          for path in glob.glob(pattern):
-              with open(path, "r", encoding="utf-8") as f:
-                  txt = f.read()
-              txt = re.sub(r"\bcompileSdkVersion\s+\S+", "compileSdkVersion 36", txt)
-              txt = re.sub(r"\bcompileSdk\s*=\s*\S+", "compileSdk = 36", txt)
-              txt = re.sub(r"\bcompileSdk\s+[^\s=]+", "compileSdk 36", txt)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(txt)
-              print("Updated:", path)
-          EOF
+      - name: Publish direct APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.ver.outputs.version }}
+          SAFE_VER: ${{ steps.ver.outputs.safe_version }}
+        run: |
+          TAG="v${SAFE_VER}"
+          APK_NAME="LinkRs_v${SAFE_VER}.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_NAME" --clobber
+          else
+            gh release create "$TAG" "$APK_NAME" \
+              --target "${{ github.sha }}" \
+              --title "LinkRs v${SAFE_VER}" \
+              --notes "Release APK build for LinkRs v${VER}"
+          fi
 
-      - name: Build Release APK
-        run: flutter build apk --release
-
-      - name: Prepare Release APK artifact
-        run: cp build/app/outputs/flutter-apk/app-release.apk LinkGo-v1.0.0-release.apk
-
-      - name: Upload LinkGo Release APK
+      - name: Upload APK and Project bundle to Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LinkGo-Release-APK
-          path: LinkGo-v1.0.0-release.apk
-          retention-days: 30
+          name: APK_LinkRs_v${{ steps.ver.outputs.safe_version }}
+          path: release_bundle/
+          include-hidden-files: true
+          retention-days: 7
